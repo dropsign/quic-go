@@ -610,3 +610,13 @@ func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
 	s.mutex.Unlock()
 	s.sender.onHasStreamControlFrame(s.streamID, (*SendStream)(s))
 }
+
+func (s *SendStream) WritableBytes() uint64 {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	sws := s.flowController.SendWindowSize()
+	if sws < 0 {
+		return 0
+	}
+	return uint64(sws)
+}

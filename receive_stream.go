@@ -389,3 +389,18 @@ func (s *ReceiveStream) signalRead() {
 	default:
 	}
 }
+
+// --- BEGIN dropsign patch ---
+// ReadableBytes returns the number of bytes immediately readable without blocking.
+// It reflects bytes enqueued in frameQueue and the current frame that haven't yet been returned by Read.
+func (s *ReceiveStream) ReadableBytes() uint64 {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	cur := 0
+	if s.currentFrame != nil {
+		cur = len(s.currentFrame) - s.readPosInFrame
+	}
+	return uint64(s.frameQueue.BufferedBytes()) + uint64(cur)
+}
+
+// --- END dropsign patch ---

@@ -209,3 +209,11 @@ func (s *Stream) checkIfCompleted() {
 		s.sender.onStreamCompleted(s.StreamID())
 	}
 }
+
+func (s *Stream) ReadableBytes() uint64 {
+	return s.receiveStr.ReadableBytes()
+}
+
+func (s *Stream) WritableBytes() uint64 {
+	return s.sendStr.WritableBytes()
+}

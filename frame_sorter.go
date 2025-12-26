@@ -235,3 +235,15 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0
 }
+
+// BufferedBytes returns how many bytes are immediately readable (contiguous)
+// starting at the current read position.
+// This is computed as the distance from readPos to the start of the first gap.
+// If readPos is already within (or at) the first gap, it returns 0.
+func (s *frameSorter) BufferedBytes() protocol.ByteCount {
+	firstGap := s.gaps.Front().Value
+	if s.readPos >= firstGap.Start {
+		return 0
+	}
+	return firstGap.Start - s.readPos
+}
