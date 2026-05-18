@@ -3,9 +3,12 @@ package quic
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
+	dropsignring "github.com/dropsign/ring"
 	"github.com/quic-go/quic-go/internal/ackhandler"
 	"github.com/quic-go/quic-go/internal/flowcontrol"
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -44,14 +47,31 @@ type SendStream struct {
 	closedForShutdown   bool // set by closeForShutdown
 	completed           bool // set when this stream has been reported to the streamSender as completed
 
-	dataForWriting []byte // during a Write() call, this slice is the part of p that still needs to be sent out
-	nextFrame      *wire.StreamFrame
+	bufferedData dropsignring.Ring
 
 	writeChan chan struct{}
 	writeOnce chan struct{}
 	deadline  time.Time
 
 	flowController flowcontrol.StreamFlowController
+}
+
+var maxTryWriteBufferSize = loadTryWriteBufferSize()
+
+func loadTryWriteBufferSize() int {
+	const defaultSize = 64 << 10
+	value := os.Getenv("QUIC_GO_TRY_WRITE_BUFFER_SIZE")
+	if value == "" {
+		return defaultSize
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return defaultSize
+	}
+	if n < protocol.MaxPacketBufferSize {
+		return int(protocol.MaxPacketBufferSize)
+	}
+	return n
 }
 
 var (
@@ -70,6 +90,7 @@ func newSendStream(
 		streamID:       streamID,
 		sender:         sender,
 		flowController: flowController,
+		bufferedData:   dropsignring.NewRing(maxTryWriteBufferSize),
 		writeChan:      make(chan struct{}, 1),
 		writeOnce:      make(chan struct{}, 1), // cap: 1, to protect against concurrent use of Write
 	}
@@ -99,6 +120,55 @@ func (s *SendStream) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// TryWrite writes data to the stream without blocking.
+// It buffers as much data as can be accepted immediately and returns (0, nil) if no progress can be made.
+// Concurrent use with Write or another TryWrite is not permitted.
+func (s *SendStream) TryWrite(p []byte) (int, error) {
+	select {
+	case s.writeOnce <- struct{}{}:
+		defer func() { <-s.writeOnce }()
+	default:
+		return 0, nil
+	}
+
+	s.mutex.Lock()
+	if s.finalError != nil {
+		if s.cancelled {
+			s.cancellationFlagged = true
+		}
+		completed := s.isNewlyCompleted()
+		err := s.finalError
+		s.mutex.Unlock()
+		if completed && s.sender != nil {
+			s.sender.onStreamCompleted(s.streamID)
+		}
+		return 0, err
+	}
+	if s.finishedWriting {
+		s.mutex.Unlock()
+		return 0, fmt.Errorf("write on closed stream %d", s.streamID)
+	}
+	if !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
+		s.mutex.Unlock()
+		return 0, errDeadline
+	}
+	if len(p) == 0 {
+		s.mutex.Unlock()
+		return 0, nil
+	}
+
+	n := s.appendBufferedDataLocked(p)
+	s.mutex.Unlock()
+	if n == 0 {
+		return 0, nil
+	}
+
+	if s.sender != nil {
+		s.sender.onHasStreamData(s.streamID, s)
+	}
+	return n, nil
+}
+
 func (s *SendStream) write(p []byte) (bool /* is newly completed */, int, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -119,65 +189,38 @@ func (s *SendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		return false, 0, nil
 	}
 
-	s.dataForWriting = p
-
 	var (
 		deadlineTimer  *utils.Timer
 		bytesWritten   int
 		notifiedSender bool
 	)
-	for {
-		var copied bool
-		var deadline time.Time
-		// As soon as dataForWriting becomes smaller than a certain size x, we copy all the data to a STREAM frame (s.nextFrame),
-		// which can then be popped the next time we assemble a packet.
-		// This allows us to return Write() when all data but x bytes have been sent out.
-		// When the user now calls Close(), this is much more likely to happen before we popped that last STREAM frame,
-		// allowing us to set the FIN bit on that frame (instead of sending an empty STREAM frame with FIN).
-		if s.canBufferStreamFrame() && len(s.dataForWriting) > 0 {
-			if s.nextFrame == nil {
-				f := wire.GetStreamFrame()
-				f.Offset = s.writeOffset
-				f.StreamID = s.streamID
-				f.DataLenPresent = true
-				f.Data = f.Data[:len(s.dataForWriting)]
-				copy(f.Data, s.dataForWriting)
-				s.nextFrame = f
-			} else {
-				l := len(s.nextFrame.Data)
-				s.nextFrame.Data = s.nextFrame.Data[:l+len(s.dataForWriting)]
-				copy(s.nextFrame.Data[l:], s.dataForWriting)
-			}
-			s.dataForWriting = nil
-			bytesWritten = len(p)
-			copied = true
-		} else {
-			bytesWritten = len(p) - len(s.dataForWriting)
-			deadline = s.deadline
-			if !deadline.IsZero() {
-				if !time.Now().Before(deadline) {
-					s.dataForWriting = nil
-					return false, bytesWritten, errDeadline
-				}
-				if deadlineTimer == nil {
-					deadlineTimer = utils.NewTimer()
-					defer deadlineTimer.Stop()
-				}
-				deadlineTimer.Reset(deadline)
-			}
-			if s.dataForWriting == nil || s.finalError != nil {
+	for bytesWritten < len(p) {
+		if n := s.appendBufferedDataLocked(p[bytesWritten:]); n > 0 {
+			bytesWritten += n
+			if bytesWritten == len(p) {
 				break
 			}
+		}
+		if s.finalError != nil {
+			break
+		}
+
+		deadline := s.deadline
+		if !deadline.IsZero() {
+			if !time.Now().Before(deadline) {
+				return false, bytesWritten, errDeadline
+			}
+			if deadlineTimer == nil {
+				deadlineTimer = utils.NewTimer()
+				defer deadlineTimer.Stop()
+			}
+			deadlineTimer.Reset(deadline)
 		}
 
 		s.mutex.Unlock()
 		if !notifiedSender {
 			s.sender.onHasStreamData(s.streamID, s) // must be called without holding the mutex
 			notifiedSender = true
-		}
-		if copied {
-			s.mutex.Lock()
-			break
 		}
 		if deadline.IsZero() {
 			<-s.writeChan
@@ -188,6 +231,13 @@ func (s *SendStream) write(p []byte) (bool /* is newly completed */, int, error)
 				deadlineTimer.SetRead()
 			}
 		}
+		s.mutex.Lock()
+	}
+
+	if bytesWritten > 0 && !notifiedSender {
+		s.mutex.Unlock()
+		s.sender.onHasStreamData(s.streamID, s)
+		notifiedSender = true
 		s.mutex.Lock()
 	}
 
@@ -203,12 +253,15 @@ func (s *SendStream) write(p []byte) (bool /* is newly completed */, int, error)
 	return false, bytesWritten, nil
 }
 
-func (s *SendStream) canBufferStreamFrame() bool {
-	var l protocol.ByteCount
-	if s.nextFrame != nil {
-		l = s.nextFrame.DataLen()
+func (s *SendStream) appendBufferedDataLocked(p []byte) int {
+	if len(p) == 0 {
+		return 0
 	}
-	return l+protocol.ByteCount(len(s.dataForWriting)) <= protocol.MaxPacketBufferSize
+	n, err := s.bufferedData.TryWrite(p)
+	if err != nil {
+		panic(fmt.Sprintf("quic: buffered ring write failed: len=%d err=%v", len(p), err))
+	}
+	return n
 }
 
 // popStreamFrame returns the next STREAM frame that is supposed to be sent on this stream
@@ -247,7 +300,7 @@ func (s *SendStream) popNewOrRetransmittedStreamFrame(maxBytes protocol.ByteCoun
 		}
 	}
 
-	if len(s.dataForWriting) == 0 && s.nextFrame == nil {
+	if s.bufferedData.Len() == 0 {
 		if s.finishedWriting && !s.finSent {
 			s.finSent = true
 			return &wire.StreamFrame{
@@ -279,7 +332,7 @@ func (s *SendStream) popNewOrRetransmittedStreamFrame(maxBytes protocol.ByteCoun
 	if f.DataLen() == sendWindow && s.flowController.IsNewlyBlocked() {
 		blocked = &wire.StreamDataBlockedFrame{StreamID: s.streamID, MaximumStreamData: s.writeOffset}
 	}
-	f.Fin = s.finishedWriting && s.dataForWriting == nil && s.nextFrame == nil && !s.finSent
+	f.Fin = s.finishedWriting && s.bufferedData.Len() == 0 && !s.finSent
 	if f.Fin {
 		s.finSent = true
 	}
@@ -287,27 +340,6 @@ func (s *SendStream) popNewOrRetransmittedStreamFrame(maxBytes protocol.ByteCoun
 }
 
 func (s *SendStream) popNewStreamFrame(maxBytes, sendWindow protocol.ByteCount, v protocol.Version) (*wire.StreamFrame, bool) {
-	if s.nextFrame != nil {
-		maxDataLen := min(sendWindow, s.nextFrame.MaxDataLen(maxBytes, v))
-		if maxDataLen == 0 {
-			return nil, true
-		}
-		nextFrame := s.nextFrame
-		s.nextFrame = nil
-		if nextFrame.DataLen() > maxDataLen {
-			s.nextFrame = wire.GetStreamFrame()
-			s.nextFrame.StreamID = s.streamID
-			s.nextFrame.Offset = s.writeOffset + maxDataLen
-			s.nextFrame.Data = s.nextFrame.Data[:nextFrame.DataLen()-maxDataLen]
-			s.nextFrame.DataLenPresent = true
-			copy(s.nextFrame.Data, nextFrame.Data[maxDataLen:])
-			nextFrame.Data = nextFrame.Data[:maxDataLen]
-		} else {
-			s.signalWrite()
-		}
-		return nextFrame, s.nextFrame != nil || s.dataForWriting != nil
-	}
-
 	f := wire.GetStreamFrame()
 	f.Fin = false
 	f.StreamID = s.streamID
@@ -325,12 +357,15 @@ func (s *SendStream) popNewStreamFrame(maxBytes, sendWindow protocol.ByteCount, 
 
 func (s *SendStream) popNewStreamFrameWithoutBuffer(f *wire.StreamFrame, maxBytes, sendWindow protocol.ByteCount, v protocol.Version) bool {
 	maxDataLen := f.MaxDataLen(maxBytes, v)
+	if frameCap := protocol.ByteCount(cap(f.Data)); frameCap < maxDataLen {
+		maxDataLen = frameCap
+	}
 	if maxDataLen == 0 { // a STREAM frame must have at least one byte of data
-		return s.dataForWriting != nil || s.nextFrame != nil || s.finishedWriting
+		return s.bufferedData.Len() > 0
 	}
 	s.getDataForWriting(f, min(maxDataLen, sendWindow))
 
-	return s.dataForWriting != nil || s.nextFrame != nil || s.finishedWriting
+	return s.bufferedData.Len() > 0
 }
 
 func (s *SendStream) maybeGetRetransmission(maxBytes protocol.ByteCount, v protocol.Version) (*wire.StreamFrame, bool /* has more retransmissions */) {
@@ -344,19 +379,13 @@ func (s *SendStream) maybeGetRetransmission(maxBytes protocol.ByteCount, v proto
 }
 
 func (s *SendStream) getDataForWriting(f *wire.StreamFrame, maxBytes protocol.ByteCount) {
-	if protocol.ByteCount(len(s.dataForWriting)) <= maxBytes {
-		f.Data = f.Data[:len(s.dataForWriting)]
-		copy(f.Data, s.dataForWriting)
-		s.dataForWriting = nil
-		s.signalWrite()
-		return
-	}
 	f.Data = f.Data[:maxBytes]
-	copy(f.Data, s.dataForWriting)
-	s.dataForWriting = s.dataForWriting[maxBytes:]
-	if s.canBufferStreamFrame() {
-		s.signalWrite()
+	n, err := s.bufferedData.TryRead(f.Data)
+	if err != nil {
+		panic(fmt.Sprintf("quic: buffered ring read failed: %v", err))
 	}
+	f.Data = f.Data[:n]
+	s.signalWrite()
 }
 
 func (s *SendStream) isNewlyCompleted() bool {
@@ -473,7 +502,7 @@ func (s *SendStream) updateSendWindow(limit protocol.ByteCount) {
 		return
 	}
 	s.mutex.Lock()
-	hasStreamData := s.dataForWriting != nil || s.nextFrame != nil
+	hasStreamData := s.bufferedData.Len() > 0
 	s.mutex.Unlock()
 	if hasStreamData {
 		s.sender.onHasStreamData(s.streamID, s)
@@ -541,6 +570,10 @@ func (s *SendStream) signalWrite() {
 	case s.writeChan <- struct{}{}:
 	default:
 	}
+}
+
+func (s *SendStream) WriteNotify() <-chan struct{} {
+	return s.writeChan
 }
 
 type sendStreamAckHandler SendStream
@@ -618,5 +651,12 @@ func (s *SendStream) WritableBytes() uint64 {
 	if sws < 0 {
 		return 0
 	}
-	return uint64(sws)
+	available := s.bufferedData.CapLeft()
+	if available == 0 {
+		return 0
+	}
+	if sws < protocol.ByteCount(available) {
+		return uint64(sws)
+	}
+	return uint64(available)
 }

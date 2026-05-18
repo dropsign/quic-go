@@ -1,8 +1,9 @@
 module github.com/quic-go/quic-go
 
-go 1.23
+go 1.24.3
 
 require (
+	github.com/dropsign/ring v0.0.0
 	github.com/francoispqt/gojay v1.2.13
 	github.com/prometheus/client_golang v1.19.1
 	github.com/quic-go/qpack v0.5.1
@@ -28,3 +29,7 @@ require (
 	google.golang.org/protobuf v1.33.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/dropsign/ring => ../ring
+
+replace github.com/dropsign/yamux => ../yamux

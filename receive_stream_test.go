@@ -97,6 +97,47 @@ func TestReceiveStreamReadData(t *testing.T) {
 	require.Equal(t, []byte{'f', 'o', 'o', 'b', 'a', 'z'}, b)
 }
 
+func TestReceiveStreamTryReadData(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newReceiveStream(42, mockSender, mockFC)
+
+	b := make([]byte, 4)
+	n, err := str.TryRead(b)
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	now := time.Now()
+	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(4), false, now)
+	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte{0xde, 0xad, 0xbe, 0xef}}, now))
+	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(4))
+	n, err = str.TryRead(b)
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+	require.Equal(t, []byte{0xde, 0xad, 0xbe, 0xef}, b)
+}
+
+func TestReceiveStreamTryReadEOF(t *testing.T) {
+	const streamID protocol.StreamID = 42
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newReceiveStream(streamID, mockSender, mockFC)
+
+	now := time.Now()
+	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(3), true, now)
+	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("fin"), Fin: true}, now))
+	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(3))
+	mockSender.EXPECT().onStreamCompleted(streamID)
+
+	b := make([]byte, 3)
+	n, err := str.TryRead(b)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 3, n)
+	require.Equal(t, []byte("fin"), b)
+}
+
 func TestReceiveStreamBlockRead(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockFC := mocks.NewMockStreamFlowController(mockCtrl)

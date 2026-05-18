@@ -138,6 +138,96 @@ func TestSendStreamWriteData(t *testing.T) {
 	)
 }
 
+func TestSendStreamTryWriteData(t *testing.T) {
+	const streamID protocol.StreamID = 42
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC)
+
+	mockSender.EXPECT().onHasStreamData(streamID, str)
+	n, err := str.TryWrite([]byte("foobar"))
+	require.NoError(t, err)
+	require.Equal(t, 6, n)
+
+	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxByteCount)
+	mockFC.EXPECT().AddBytesSent(protocol.ByteCount(6))
+	frame, _, hasMore := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+	require.False(t, hasMore)
+	require.EqualExportedValues(t,
+		&wire.StreamFrame{StreamID: streamID, Data: []byte("foobar"), DataLenPresent: true},
+		frame.Frame,
+	)
+}
+
+func TestSendStreamTryWriteReturnsNoProgressWhenBufferIsFull(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	str := newSendStream(context.Background(), 42, nil, mockFC)
+	_, err := str.bufferedData.TryWrite(make([]byte, maxTryWriteBufferSize))
+	require.NoError(t, err)
+
+	n, err := str.TryWrite([]byte("x"))
+	require.NoError(t, err)
+	require.Zero(t, n)
+}
+
+func TestSendStreamTryWriteBuffersConfiguredBacklog(t *testing.T) {
+	const streamID protocol.StreamID = 42
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC)
+
+	payload := bytes.Repeat([]byte("a"), maxTryWriteBufferSize+17)
+	mockSender.EXPECT().onHasStreamData(streamID, str)
+	n, err := str.TryWrite(payload)
+	require.NoError(t, err)
+	require.Equal(t, maxTryWriteBufferSize, n)
+
+	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxByteCount).AnyTimes()
+	mockFC.EXPECT().AddBytesSent(gomock.Any()).AnyTimes()
+
+	var got []byte
+	for {
+		frame, _, hasMore := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		if frame.Frame != nil {
+			got = append(got, frame.Frame.Data...)
+		}
+		if !hasMore {
+			break
+		}
+	}
+	require.Equal(t, payload[:maxTryWriteBufferSize], got)
+}
+
+func TestSendStreamWriteThenTryWriteData(t *testing.T) {
+	const streamID protocol.StreamID = 42
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC)
+
+	mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+
+	n, err := str.Write([]byte("prefix:"))
+	require.NoError(t, err)
+	require.Equal(t, len("prefix:"), n)
+
+	n, err = str.TryWrite([]byte("payload"))
+	require.NoError(t, err)
+	require.Equal(t, len("payload"), n)
+
+	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxByteCount)
+	mockFC.EXPECT().AddBytesSent(protocol.ByteCount(len("prefix:") + len("payload")))
+	frame, _, hasMore := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+	require.False(t, hasMore)
+	require.EqualExportedValues(t,
+		&wire.StreamFrame{StreamID: streamID, Data: []byte("prefix:payload"), DataLenPresent: true},
+		frame.Frame,
+	)
+}
+
 func TestSendStreamLargeWrites(t *testing.T) {
 	const streamID protocol.StreamID = 1337
 	mockCtrl := gomock.NewController(t)
@@ -145,8 +235,8 @@ func TestSendStreamLargeWrites(t *testing.T) {
 	mockSender := NewMockStreamSender(mockCtrl)
 	str := newSendStream(context.Background(), streamID, mockSender, mockFC)
 
-	mockSender.EXPECT().onHasStreamData(streamID, str)
-	data := make([]byte, 5000)
+	mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+	data := make([]byte, maxTryWriteBufferSize*2)
 	rand.Read(data)
 	errChan := make(chan error, 1)
 	go func() {
@@ -162,25 +252,23 @@ func TestSendStreamLargeWrites(t *testing.T) {
 
 	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxPacketBufferSize).AnyTimes()
 	mockFC.EXPECT().AddBytesSent(gomock.Any()).AnyTimes()
+	mockFC.EXPECT().IsNewlyBlocked().Return(false).AnyTimes()
 	var offset protocol.ByteCount
 	const size = 40
-	for offset+size < protocol.ByteCount(len(data))-protocol.MaxPacketBufferSize {
+	for offset+size < protocol.ByteCount(len(data))-protocol.ByteCount(maxTryWriteBufferSize) {
 		frame, _, hasMore := str.popStreamFrame(size+expectedFrameHeaderLen(streamID, offset), protocol.Version1)
 		require.NotNil(t, frame.Frame)
 		require.True(t, hasMore)
 		require.Equal(t, offset, frame.Frame.Offset)
 		require.Equal(t, data[offset:offset+size], frame.Frame.Data)
 		offset += size
-		require.True(t, mockCtrl.Satisfied())
 	}
-	// Write should still be blocked, since there's more than protocol.MaxPacketBufferSize left to send
+	// Write should still be blocked, since there's more than maxTryWriteBufferSize left to enqueue.
 	select {
 	case err := <-errChan:
 		require.NoError(t, err)
 	case <-time.After(scaleDuration(5 * time.Millisecond)): // short wait to ensure write is blocked
 	}
-
-	mockSender.EXPECT().onHasStreamData(streamID, str) // from the Close call
 	frame, _, hasMore := str.popStreamFrame(size+expectedFrameHeaderLen(streamID, offset), protocol.Version1)
 	require.NotNil(t, frame.Frame)
 	require.True(t, hasMore)
@@ -194,11 +282,18 @@ func TestSendStreamLargeWrites(t *testing.T) {
 		t.Fatal("timeout")
 	}
 
-	frame, _, hasMore = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
-	require.NotNil(t, frame.Frame)
-	require.False(t, hasMore)
-	require.Equal(t, data[offset:], frame.Frame.Data)
-	require.True(t, frame.Frame.Fin)
+	var rest []byte
+	for {
+		frame, _, hasMore = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, frame.Frame)
+		rest = append(rest, frame.Frame.Data...)
+		if frame.Frame.Fin {
+			require.False(t, hasMore)
+			break
+		}
+		require.True(t, hasMore)
+	}
+	require.Equal(t, data[offset:], rest)
 }
 
 func TestSendStreamLargeWriteBlocking(t *testing.T) {
@@ -213,7 +308,7 @@ func TestSendStreamLargeWriteBlocking(t *testing.T) {
 	require.NoError(t, err)
 	errChan := make(chan error, 1)
 	go func() {
-		_, err := (&writerWithTimeout{Writer: str, Timeout: time.Second}).Write(make([]byte, protocol.MaxPacketBufferSize))
+		_, err := (&writerWithTimeout{Writer: str, Timeout: time.Second}).Write(make([]byte, maxTryWriteBufferSize))
 		errChan <- err
 	}()
 
@@ -311,14 +406,18 @@ func TestSendStreamDeadlineRemoval(t *testing.T) {
 	require.NoError(t, err)
 
 	// large writes might block, and therefore subject to the deadline
-	errChan := make(chan error, 1)
+	type writeResult struct {
+		n   int
+		err error
+	}
+	errChan := make(chan writeResult, 1)
 	go func() {
-		_, err := (&writerWithTimeout{Writer: str, Timeout: 5 * time.Second}).Write(make([]byte, 2000))
-		errChan <- err
+		n, err := (&writerWithTimeout{Writer: str, Timeout: 5 * time.Second}).Write(make([]byte, maxTryWriteBufferSize+2000))
+		errChan <- writeResult{n: n, err: err}
 	}()
 	select {
-	case err := <-errChan:
-		t.Fatalf("write should not have returned yet: %v", err)
+	case res := <-errChan:
+		t.Fatalf("write should not have returned yet: %v", res.err)
 	case <-time.After(deadline / 2):
 	}
 
@@ -326,16 +425,17 @@ func TestSendStreamDeadlineRemoval(t *testing.T) {
 	require.NoError(t, str.SetWriteDeadline(time.Time{}))
 
 	select {
-	case err := <-errChan:
-		t.Fatalf("write should not have returned yet: %v", err)
+	case res := <-errChan:
+		t.Fatalf("write should not have returned yet: %v", res.err)
 	case <-time.After(deadline):
 	}
 
 	// now set the deadline to the past to make Write return immediately
 	require.NoError(t, str.SetWriteDeadline(time.Now().Add(-time.Second)))
 	select {
-	case err := <-errChan:
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case res := <-errChan:
+		require.ErrorIs(t, res.err, os.ErrDeadlineExceeded)
+		require.Positive(t, res.n)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
@@ -344,8 +444,8 @@ func TestSendStreamDeadlineRemoval(t *testing.T) {
 	mockFC.EXPECT().AddBytesSent(gomock.Any())
 	frame, _, hasMoreData := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 	require.NotNil(t, frame.Frame)
-	require.False(t, hasMoreData)
-	require.Equal(t, []byte("foobar"), frame.Frame.Data)
+	require.True(t, hasMoreData)
+	require.True(t, bytes.HasPrefix(frame.Frame.Data, []byte("foobar")))
 }
 
 func TestSendStreamDeadlineExtension(t *testing.T) {
@@ -358,29 +458,36 @@ func TestSendStreamDeadlineExtension(t *testing.T) {
 	require.NoError(t, str.SetWriteDeadline(time.Now().Add(deadline)))
 
 	mockSender.EXPECT().onHasStreamData(gomock.Any(), str)
-	errChan := make(chan error, 1)
+	type writeResult struct {
+		n   int
+		err error
+	}
+	errChan := make(chan writeResult, 1)
 	go func() {
-		_, err := (&writerWithTimeout{Writer: str, Timeout: 5 * time.Second}).Write(make([]byte, 2000))
-		errChan <- err
+		n, err := (&writerWithTimeout{Writer: str, Timeout: 5 * time.Second}).Write(make([]byte, maxTryWriteBufferSize+2000))
+		errChan <- writeResult{n: n, err: err}
 	}()
 	select {
-	case err := <-errChan:
-		t.Fatalf("write should not have returned yet: %v", err)
+	case res := <-errChan:
+		t.Fatalf("write should not have returned yet: %v", res.err)
 	case <-time.After(deadline / 2):
 	}
 
 	// extend the deadline
 	require.NoError(t, str.SetWriteDeadline(time.Now().Add(deadline)))
 	select {
-	case err := <-errChan:
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case res := <-errChan:
+		require.ErrorIs(t, res.err, os.ErrDeadlineExceeded)
+		require.Positive(t, res.n)
 	case <-time.After(deadline * 3 / 2):
 		t.Fatal("timeout")
 	}
 
+	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxByteCount)
+	mockFC.EXPECT().AddBytesSent(gomock.Any())
 	frame, _, hasMoreData := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
-	require.Nil(t, frame.Frame)
-	require.False(t, hasMoreData)
+	require.NotNil(t, frame.Frame)
+	require.True(t, hasMoreData)
 }
 
 func TestSendStreamClose(t *testing.T) {
@@ -499,7 +606,7 @@ func TestSendStreamCloseForShutdown(t *testing.T) {
 	mockSender.EXPECT().onHasStreamData(streamID, str)
 	errChan := make(chan error, 1)
 	go func() {
-		_, err := strWithTimeout.Write(bytes.Repeat([]byte("foobar"), 1000))
+		_, err := strWithTimeout.Write(make([]byte, maxTryWriteBufferSize+2000))
 		errChan <- err
 	}()
 
@@ -576,7 +683,7 @@ func TestSendStreamCancellation(t *testing.T) {
 	mockSender.EXPECT().onHasStreamData(streamID, str).Do(func(protocol.StreamID, *SendStream) { close(wrote) })
 	errChan := make(chan error, 1)
 	go func() {
-		_, err := strWithTimeout.Write(make([]byte, 2000))
+		_, err := strWithTimeout.Write(make([]byte, maxTryWriteBufferSize+2000))
 		errChan <- err
 	}()
 

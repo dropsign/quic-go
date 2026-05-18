@@ -115,11 +115,21 @@ func (s *Stream) Read(p []byte) (int, error) {
 	return s.receiveStr.Read(p)
 }
 
+// TryRead reads from the stream without blocking.
+func (s *Stream) TryRead(p []byte) (int, error) {
+	return s.receiveStr.TryRead(p)
+}
+
 // Write writes data to the stream.
 // Write can be made to time out using [Stream.SetWriteDeadline] or [Stream.SetDeadline].
 // If the stream was canceled, the error is a [StreamError].
 func (s *Stream) Write(p []byte) (int, error) {
 	return s.sendStr.Write(p)
+}
+
+// TryWrite writes to the stream without blocking.
+func (s *Stream) TryWrite(p []byte) (int, error) {
+	return s.sendStr.TryWrite(p)
 }
 
 // CancelWrite aborts sending on this stream.
@@ -216,4 +226,12 @@ func (s *Stream) ReadableBytes() uint64 {
 
 func (s *Stream) WritableBytes() uint64 {
 	return s.sendStr.WritableBytes()
+}
+
+func (s *Stream) ReadNotify() <-chan struct{} {
+	return s.receiveStr.ReadNotify()
+}
+
+func (s *Stream) WriteNotify() <-chan struct{} {
+	return s.sendStr.WriteNotify()
 }

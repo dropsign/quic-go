@@ -100,3 +100,54 @@ func TestStreamCompletion(t *testing.T) {
 		completeReadSide(t, str, mockCtrl, mockFC)
 	})
 }
+
+func TestStreamNotifyChannels(t *testing.T) {
+	const streamID protocol.StreamID = 1337
+	mockCtrl := gomock.NewController(t)
+	mockSender := NewMockStreamSender(mockCtrl)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	str := newStream(context.Background(), streamID, mockSender, mockFC)
+
+	readCh := str.ReadNotify()
+	writeCh := str.WriteNotify()
+
+	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(3), false, gomock.Any()).Return(nil)
+	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("abc")}, time.Now()))
+
+	select {
+	case <-readCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for read notify")
+	}
+
+	require.NoError(t, str.SetWriteDeadline(time.Now().Add(time.Second)))
+
+	select {
+	case <-writeCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for write notify")
+	}
+}
+
+func TestStreamTryReadAndTryWrite(t *testing.T) {
+	const streamID protocol.StreamID = 1337
+	mockCtrl := gomock.NewController(t)
+	mockSender := NewMockStreamSender(mockCtrl)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	str := newStream(context.Background(), streamID, mockSender, mockFC)
+
+	mockSender.EXPECT().onHasStreamData(streamID, gomock.Any())
+	n, err := str.TryWrite([]byte("abc"))
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+
+	now := time.Now()
+	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(3), false, now)
+	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("xyz")}, now))
+	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(3))
+	buf := make([]byte, 3)
+	n, err = str.TryRead(buf)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.Equal(t, []byte("xyz"), buf)
+}

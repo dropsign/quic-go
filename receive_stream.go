@@ -102,6 +102,33 @@ func (s *ReceiveStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// TryRead reads data from the stream without blocking.
+// It returns (0, nil) if no data is immediately available.
+// Concurrent use with Read or another TryRead is not permitted.
+func (s *ReceiveStream) TryRead(p []byte) (int, error) {
+	select {
+	case s.readOnce <- struct{}{}:
+		defer func() { <-s.readOnce }()
+	default:
+		return 0, nil
+	}
+
+	s.mutex.Lock()
+	hasStreamWindowUpdate, hasConnWindowUpdate, completed, n, err := s.tryReadImpl(p)
+	s.mutex.Unlock()
+
+	if completed && s.sender != nil {
+		s.sender.onStreamCompleted(s.streamID)
+	}
+	if hasStreamWindowUpdate && s.sender != nil {
+		s.sender.onHasStreamControlFrame(s.streamID, s)
+	}
+	if hasConnWindowUpdate && s.sender != nil {
+		s.sender.onHasConnectionData()
+	}
+	return n, err
+}
+
 func (s *ReceiveStream) isNewlyCompleted() bool {
 	if s.completed {
 		return false
@@ -121,6 +148,54 @@ func (s *ReceiveStream) isNewlyCompleted() bool {
 		return true
 	}
 	return false
+}
+
+func (s *ReceiveStream) tryReadImpl(p []byte) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, completed bool, _ int, _ error) {
+	if len(p) == 0 {
+		return false, false, false, 0, nil
+	}
+	if s.currentFrameIsLast && s.currentFrame == nil {
+		s.errorRead = true
+		return false, false, s.isNewlyCompleted(), 0, io.EOF
+	}
+	if s.cancelledRemotely || s.cancelledLocally {
+		s.errorRead = true
+		return false, false, s.isNewlyCompleted(), 0, s.cancelErr
+	}
+	if s.closeForShutdownErr != nil {
+		return false, false, false, 0, s.closeForShutdownErr
+	}
+
+	if s.currentFrame == nil || s.readPosInFrame >= len(s.currentFrame) {
+		s.dequeueNextFrame()
+	}
+	if s.currentFrame == nil {
+		if s.currentFrameIsLast {
+			s.errorRead = true
+			return false, false, s.isNewlyCompleted(), 0, io.EOF
+		}
+		return false, false, false, 0, nil
+	}
+
+	n := copy(p, s.currentFrame[s.readPosInFrame:])
+	s.readPosInFrame += n
+
+	if !s.cancelledRemotely {
+		hasStreamWindowUpdate, hasConnWindowUpdate = s.flowController.AddBytesRead(protocol.ByteCount(n))
+		if hasStreamWindowUpdate {
+			s.queuedMaxStreamData = true
+		}
+	}
+
+	if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
+		s.currentFrame = nil
+		if s.currentFrameDone != nil {
+			s.currentFrameDone()
+		}
+		s.errorRead = true
+		return hasStreamWindowUpdate, hasConnWindowUpdate, s.isNewlyCompleted(), n, io.EOF
+	}
+	return hasStreamWindowUpdate, hasConnWindowUpdate, false, n, nil
 }
 
 func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, _ int, _ error) {
@@ -388,6 +463,10 @@ func (s *ReceiveStream) signalRead() {
 	case s.readChan <- struct{}{}:
 	default:
 	}
+}
+
+func (s *ReceiveStream) ReadNotify() <-chan struct{} {
+	return s.readChan
 }
 
 // --- BEGIN dropsign patch ---
