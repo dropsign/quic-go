@@ -3,10 +3,10 @@
 package logging
 
 import (
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/dropsign/quic-go/internal/protocol"
+	"github.com/dropsign/quic-go/internal/qerr"
+	"github.com/dropsign/quic-go/internal/utils"
+	"github.com/dropsign/quic-go/internal/wire"
 )
 
 type (

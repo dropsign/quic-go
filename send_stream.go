@@ -8,13 +8,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dropsign/quic-go/internal/ackhandler"
+	"github.com/dropsign/quic-go/internal/flowcontrol"
+	"github.com/dropsign/quic-go/internal/protocol"
+	"github.com/dropsign/quic-go/internal/qerr"
+	"github.com/dropsign/quic-go/internal/utils"
+	"github.com/dropsign/quic-go/internal/wire"
 	dropsignring "github.com/dropsign/ring"
-	"github.com/quic-go/quic-go/internal/ackhandler"
-	"github.com/quic-go/quic-go/internal/flowcontrol"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/internal/wire"
 )
 
 // A SendStream is a unidirectional Send Stream.

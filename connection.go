@@ -14,15 +14,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/ackhandler"
-	"github.com/quic-go/quic-go/internal/flowcontrol"
-	"github.com/quic-go/quic-go/internal/handshake"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/internal/utils/ringbuffer"
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/logging"
+	"github.com/dropsign/quic-go/internal/ackhandler"
+	"github.com/dropsign/quic-go/internal/flowcontrol"
+	"github.com/dropsign/quic-go/internal/handshake"
+	"github.com/dropsign/quic-go/internal/protocol"
+	"github.com/dropsign/quic-go/internal/qerr"
+	"github.com/dropsign/quic-go/internal/utils"
+	"github.com/dropsign/quic-go/internal/utils/ringbuffer"
+	"github.com/dropsign/quic-go/internal/wire"
+	"github.com/dropsign/quic-go/logging"
 )
 
 type unpacker interface {

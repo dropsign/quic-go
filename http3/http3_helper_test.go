@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dropsign/quic-go"
+	"github.com/dropsign/quic-go/internal/protocol"
 	"github.com/quic-go/qpack"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/protocol"
 
 	"github.com/stretchr/testify/require"
 )

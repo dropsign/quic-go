@@ -11,10 +11,10 @@ import (
 	"os"
 	"sync"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/internal/testdata"
-	"github.com/quic-go/quic-go/qlog"
+	"github.com/dropsign/quic-go"
+	"github.com/dropsign/quic-go/http3"
+	"github.com/dropsign/quic-go/internal/testdata"
+	"github.com/dropsign/quic-go/qlog"
 )
 
 func main() {

@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/logging"
+	"github.com/dropsign/quic-go"
+	quicproxy "github.com/dropsign/quic-go/integrationtests/tools/proxy"
+	"github.com/dropsign/quic-go/internal/protocol"
+	"github.com/dropsign/quic-go/logging"
 
 	"github.com/stretchr/testify/require"
 )

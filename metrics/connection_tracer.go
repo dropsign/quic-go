@@ -7,9 +7,9 @@ import (
 	"net"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/logging"
+	"github.com/dropsign/quic-go"
+	"github.com/dropsign/quic-go/internal/qerr"
+	"github.com/dropsign/quic-go/logging"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
